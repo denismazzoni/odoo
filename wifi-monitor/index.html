@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wi-Fi Monitor</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --acc:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); padding:20px; }
+  h1 { font-size:20px; margin:0 0 16px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap:16px; }
+  .card { background:var(--card); border-radius:14px; padding:18px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); margin:0 0 12px; }
+  .big { font-size:56px; font-weight:700; line-height:1; font-variant-numeric: tabular-nums; }
+  .unit { font-size:18px; color:var(--mut); margin-left:4px; }
+  .label { font-size:16px; font-weight:600; margin-top:8px; }
+  .bar { height:10px; background:#334155; border-radius:6px; overflow:hidden; margin:12px 0; }
+  .bar > div { height:100%; width:0; transition: width .4s, background .4s; }
+  .meta { font-size:13px; color:var(--mut); line-height:1.6; }
+  .row { display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; }
+  .stat { flex:1; min-width:110px; }
+  .stat .v { font-size:28px; font-weight:700; font-variant-numeric: tabular-nums; }
+  .stat .k { font-size:12px; color:var(--mut); }
+  canvas { width:100%; height:140px; display:block; margin-top:14px; background:#0b1220; border-radius:8px; }
+  input[type=text] { width:100%; padding:10px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--txt); font-size:14px; }
+  button { padding:12px 18px; border:0; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; background:var(--acc); color:#0f172a; }
+  button.stop { background:#f87171; }
+  .warn { background:#422006; color:#fde68a; padding:10px; border-radius:8px; font-size:13px; margin-top:10px; display:none; }
+  .err { color:#fca5a5; font-size:13px; margin-top:8px; min-height:1em; }
+  .note { font-size:12px; color:var(--mut); margin-top:10px; }
+</style>
+</head>
+<body>
+<h1>Wi-Fi Monitor</h1>
+<div class="grid">
+
+  <section class="card">
+    <h2>Força do sinal</h2>
+    <div><span id="rssi" class="big">--</span><span class="unit">dBm</span></div>
+    <div id="quality" class="label">Aguardando…</div>
+    <div class="bar"><div id="qbar"></div></div>
+    <div class="meta">
+      Rede: <span id="ssid">--</span><br>
+      Interface: <span id="iface">--</span> · Taxa de link: <span id="rate">--</span><br>
+      Fonte: <span id="src">--</span> <span id="est"></span>
+    </div>
+    <div id="sigErr" class="err"></div>
+    <canvas id="sigChart"></canvas>
+    <div class="note">Gráfico: últimos ~2 min. Mais perto de 0 = melhor (ex.: -50 excelente, -70 fraco, -80 ruim).</div>
+  </section>
+
+  <section class="card">
+    <h2>Velocidade em tempo real</h2>
+    <label class="meta" for="target">Alvo do teste (servidor de medição)</label>
+    <input id="target" type="text" spellcheck="false">
+    <div id="loopWarn" class="warn">
+      Alvo em loopback (esta mesma máquina): o tráfego não passa pelo Wi-Fi e o resultado
+      não reflete sua conexão. Rode <code>server.py --host 0.0.0.0</code> em outro aparelho
+      da rede (cabeado de preferência) e aponte para ele, ex.: <code>http://192.168.0.10:8000</code>.
+    </div>
+    <div style="margin:14px 0"><button id="btn">Iniciar teste contínuo</button></div>
+    <div class="row">
+      <div class="stat"><div class="v" id="dl">--</div><div class="k">Download agora (Mbps)</div></div>
+      <div class="stat"><div class="v" id="ul">--</div><div class="k">Upload agora (Mbps)</div></div>
+    </div>
+    <div class="row">
+      <div class="stat"><div class="v" id="ping">--</div><div class="k">Ping (ms)</div></div>
+      <div class="stat"><div class="v" id="jit">--</div><div class="k">Jitter (ms)</div></div>
+      <div class="stat"><div class="v" id="dlAvg">--</div><div class="k">Média download</div></div>
+    </div>
+    <div id="speedErr" class="err"></div>
+    <canvas id="spdChart"></canvas>
+    <div class="note">Cada ciclo: ping → download 25 MB → upload 10 MB, em loop. Um por vez, para não dividir a banda.</div>
+  </section>
+
+</div>
+
+<script>
+const DL_MB = 25, UL_MB = 10, PING_N = 5;
+const $ = id => document.getElementById(id);
+const sigHist = [];   // dBm
+const spdHist = [];   // Mbps download por ciclo
+let running = false;
+let ulBuf = null;
+
+// ---------- sinal (sempre polling, servidor local) ----------
+function quality(d) {
+  if (d >= -50) return ['Excelente', '#16a34a'];
+  if (d >= -60) return ['Muito bom', '#22c55e'];
+  if (d >= -67) return ['Bom', '#84cc16'];
+  if (d >= -70) return ['Razoável', '#eab308'];
+  if (d >= -80) return ['Fraco', '#f97316'];
+  return ['Muito fraco', '#dc2626'];
+}
+
+async function pollSignal() {
+  try {
+    const d = await (await fetch('/api/signal', { cache: 'no-store' })).json();
+    if (!d.ok) {
+      $('sigErr').textContent = d.error;
+    } else {
+      $('sigErr').textContent = '';
+      const v = d.rssi_dbm;
+      $('rssi').textContent = v ?? '--';
+      const [label, color] = quality(v);
+      $('quality').textContent = label;
+      $('quality').style.color = color;
+      const pct = Math.max(0, Math.min(100, (v + 90) / 60 * 100));  // -90..-30 dBm
+      $('qbar').style.width = pct + '%';
+      $('qbar').style.background = color;
+      $('ssid').textContent = d.ssid || '--';
+      $('iface').textContent = d.interface || '--';
+      $('rate').textContent = d.rate_mbps ? d.rate_mbps + ' Mbps' : '--';
+      $('src').textContent = d.source;
+      $('est').textContent = d.estimated ? '(dBm estimado a partir de ' + d.signal_pct + '%)' : '';
+      sigHist.push(v);
+      if (sigHist.length > 120) sigHist.shift();
+      drawChart($('sigChart'), sigHist, -90, -30, '#38bdf8', ' dBm');
+    }
+  } catch (e) {
+    $('sigErr').textContent = 'Servidor local indisponível. Ele está rodando?';
+  }
+  setTimeout(pollSignal, 1000);
+}
+
+// ---------- gráfico ----------
+function drawChart(canvas, data, min, max, color, unit) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#64748b'; ctx.font = '11px system-ui';
+  for (let i = 0; i <= 3; i++) {
+    const y = 6 + (h - 12) * i / 3;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    const val = max - (max - min) * i / 3;
+    ctx.fillText(Math.round(val) + unit, 4, y - 2);
+  }
+  if (data.length < 2) return;
+  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+  const step = w / Math.max(data.length - 1, 1);
+  data.forEach((v, i) => {
+    const y = 6 + (h - 12) * (1 - (Math.min(Math.max(v, min), max) - min) / (max - min));
+    i ? ctx.lineTo(i * step, y) : ctx.moveTo(i * step, y);
+  });
+  ctx.stroke();
+}
+
+// ---------- medições ----------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function measurePing(base) {
+  const times = [];
+  for (let i = 0; i < PING_N; i++) {
+    const t = performance.now();
+    await fetch(`${base}/api/ping?_=${Math.random()}`, { cache: 'no-store' });
+    times.push(performance.now() - t);
+    if (!running) break;
+  }
+  const avg = times.reduce((a, b) => a + b, 0) / times.length;
+  let jit = 0;
+  for (let i = 1; i < times.length; i++) jit += Math.abs(times[i] - times[i - 1]);
+  jit = times.length > 1 ? jit / (times.length - 1) : 0;
+  return { avg, jit };
+}
+
+async function measureDownload(base, onLive) {
+  const res = await fetch(`${base}/api/download?mb=${DL_MB}&_=${Math.random()}`, { cache: 'no-store' });
+  const reader = res.body.getReader();
+  let bytes = 0, t0 = performance.now(), lastT = t0, lastB = 0;
+  try {
+    while (running) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      const now = performance.now();
+      if (now - lastT >= 250) {
+        onLive(((bytes - lastB) * 8) / ((now - lastT) / 1000) / 1e6);
+        lastT = now; lastB = bytes;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  const secs = (performance.now() - t0) / 1000;
+  return bytes * 8 / secs / 1e6;
+}
+
+function measureUpload(base, onLive) {
+  return new Promise((resolve, reject) => {
+    if (!ulBuf) ulBuf = new Uint8Array(UL_MB * 1024 * 1024);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${base}/api/upload`);
+    const t0 = performance.now();
+    let lastT = t0, lastB = 0;
+    xhr.upload.onprogress = e => {
+      const now = performance.now();
+      if (now - lastT >= 250) {
+        onLive(((e.loaded - lastB) * 8) / ((now - lastT) / 1000) / 1e6);
+        lastT = now; lastB = e.loaded;
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status !== 200) return reject(new Error('upload HTTP ' + xhr.status));
+      const secs = (performance.now() - t0) / 1000;
+      resolve(ulBuf.length * 8 / secs / 1e6);
+    };
+    xhr.onerror = () => reject(new Error('falha de rede no upload'));
+    xhr.send(ulBuf);
+  });
+}
+
+function fmt(v) { return v == null || isNaN(v) ? '--' : v.toFixed(1); }
+
+async function testLoop(base) {
+  while (running) {
+    try {
+      const p = await measurePing(base);
+      $('ping').textContent = fmt(p.avg);
+      $('jit').textContent = fmt(p.jit);
+      if (!running) break;
+
+      const dl = await measureDownload(base, v => $('dl').textContent = fmt(v));
+      $('dl').textContent = fmt(dl);
+      spdHist.push(dl);
+      if (spdHist.length > 60) spdHist.shift();
+      $('dlAvg').textContent = fmt(spdHist.reduce((a, b) => a + b, 0) / spdHist.length);
+      drawChart($('spdChart'), spdHist, 0, Math.max(100, ...spdHist) * 1.1, '#22c55e', ' Mbps');
+      if (!running) break;
+
+      const ul = await measureUpload(base, v => $('ul').textContent = fmt(v));
+      $('ul').textContent = fmt(ul);
+      $('speedErr').textContent = '';
+    } catch (e) {
+      $('speedErr').textContent = 'Erro: ' + e.message + ' (tentando de novo em 3 s)';
+      await sleep(3000);
+    }
+  }
+}
+
+function setRunning(on) {
+  running = on;
+  const b = $('btn');
+  b.textContent = on ? 'Parar teste' : 'Iniciar teste contínuo';
+  b.className = on ? 'stop' : '';
+}
+
+$('btn').onclick = () => {
+  if (running) { setRunning(false); return; }
+  const base = $('target').value.trim().replace(/\/$/, '');
+  if (!/^https?:\/\//.test(base)) { $('speedErr').textContent = 'Alvo deve começar com http:// ou https://'; return; }
+  $('speedErr').textContent = '';
+  setRunning(true);
+  testLoop(base);
+};
+
+$('target').value = location.origin;
+function checkLoopback() {
+  const h = new URL($('target').value.trim() || location.origin).hostname;
+  $('loopWarn').style.display = (h === 'localhost' || h === '127.0.0.1' || h === '::1') ? 'block' : 'none';
+}
+$('target').addEventListener('input', checkLoopback);
+checkLoopback();
+
+pollSignal();
+</script>
+</body>
+</html>
