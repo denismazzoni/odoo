@@ -94,7 +94,14 @@ function quality(d) {
   return ['Muito fraco', '#dc2626'];
 }
 
+const IS_LOCAL = ['localhost', '127.0.0.1', '::1'].includes(location.hostname);
+
 async function pollSignal() {
+  if (!IS_LOCAL) {
+    // Página aberta de outro aparelho (ex.: iPhone): o sinal lido seria o do servidor, não o deste aparelho.
+    $('sigErr').textContent = 'Sinal só é lido no PC que roda o servidor. No iPhone, veja o sinal no painel do roteador.';
+    return;
+  }
   try {
     const d = await (await fetch('/api/signal', { cache: 'no-store' })).json();
     if (!d.ok) {
